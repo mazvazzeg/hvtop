@@ -4,6 +4,7 @@ internal sealed class Tui
 {
     private readonly AppState state;
     private readonly Options options;
+    private readonly bool missingAdmin;
     private const string ColGap = "    ";
     private const string KeyboardTipsText = "Arrows move  PgUp/PgDn/Home/End page nav  Enter drill  s sort  S dir  w new pane  W close  Tab cycle  f refresh  r rescan  q quit";
     private const int MaxNameWidth = 32;
@@ -59,10 +60,11 @@ internal sealed class Tui
     private int mappedContentHeight;
     private int activePaneContentHeight;
 
-    public Tui(AppState state, Options options)
+    public Tui(AppState state, Options options, bool missingAdmin)
     {
         this.state = state;
         this.options = options;
+        this.missingAdmin = missingAdmin;
         panes.Add(CapturePaneState());
     }
 
@@ -879,7 +881,8 @@ internal sealed class Tui
         var sort = CurrentSortLabel();
         WriteLine(0, $"{Program.AppName} {Program.DisplayVersion}  Sample: {s.At:HH:mm:ss}  Refresh: {state.Refresh.TotalSeconds:N1}s  History: {options.History.TotalMinutes:N0}m  Sort: {sort}", ConsoleColor.White);
         WriteLine(1, Nav(), ConsoleColor.Yellow);
-        WriteLine(2, KeyboardTipsText, ConsoleColor.DarkGray);
+        WriteLine(2, missingAdmin ? "WARN: No admin privileges; DiskPart skipped.  " + KeyboardTipsText : KeyboardTipsText,
+            missingAdmin ? ConsoleColor.Yellow : ConsoleColor.DarkGray);
 
         var fatalError = state.ReadFatalError();
         if (IsLoading(s) && string.IsNullOrWhiteSpace(fatalError))

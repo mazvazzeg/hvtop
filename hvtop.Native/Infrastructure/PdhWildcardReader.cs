@@ -1,111 +1,107 @@
 namespace hvtop.Native;
 
-internal static class PdhWildcardReader
+// Owned by one collector. Views can aggregate the same raw sample under different names.
+internal sealed class PdhWildcardReader : IDisposable
 {
-    public static Dictionary<string, int> LastInstanceCounts { get; } = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Dictionary<string, Reading>> paths = new(StringComparer.OrdinalIgnoreCase);
+    private PdhQuery? query;
+    private long? lastExpansion;
 
-    public static Dictionary<string, double> Read(string wildcardPath, Func<string, string>? normalizeInstance = null)
+    public void Register((string Name, string Path)[] specs)
     {
-        var result = ReadMany([(wildcardPath, wildcardPath)], normalizeInstance);
-        if (!result.TryGetValue(wildcardPath, out var group))
-            return new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-
-        LastInstanceCounts.Clear();
-        foreach (var pair in group.InstanceCounts)
-            LastInstanceCounts[pair.Key] = pair.Value;
-        return group.Values;
+        foreach (var (_, path) in specs)
+            paths.TryAdd(path, new(StringComparer.OrdinalIgnoreCase));
     }
 
-    public static Dictionary<string, PdhWildcardGroupResult> ReadMany((string Name, string Path)[] specs, Func<string, string>? normalizeInstance = null)
+    public void Collect(bool refresh)
     {
-        normalizeInstance ??= NormalizeDefaultInstance;
-        var results = specs
-            .Select(spec => spec.Name)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(
-                name => name,
-                _ => new PdhWildcardGroupResult(
-                    new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase),
-                    new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)),
-                StringComparer.OrdinalIgnoreCase);
-
-        using var query = new PdhQuery();
-        var counters = new List<(string Name, Counter Counter)>();
-        foreach (var spec in specs)
+        if (refresh || lastExpansion is null || Stopwatch.GetElapsedTime(lastExpansion.Value) >= TimeSpan.FromSeconds(10))
         {
-            string[] paths;
-            try
-            {
-                paths = Native.ExpandWildcardPath(spec.Path);
-            }
-            catch
-            {
-                continue;
-            }
-
-            foreach (var path in paths)
-            {
-                try
-                {
-                    counters.Add((spec.Name, query.Add(path)));
-                }
-                catch
-                {
-                    // Some wildcard expansions can include transient instances. Ignore them.
-                }
-            }
+            query ??= new PdhQuery();
+            foreach (var (wildcard, counters) in paths)
+                Reconcile(wildcard, counters, query);
+            lastExpansion = Stopwatch.GetTimestamp();
         }
 
-        if (counters.Count == 0) return results;
+        if (query is null || !paths.Values.Any(counters => counters.Count > 0))
+            return;
 
         try
         {
             query.Collect();
-            Thread.Sleep(100);
-            query.Collect();
         }
-        catch
+        catch (InvalidOperationException)
         {
-            return results;
+            // Do not publish stale rates. Reopen and prime the query next time.
+            Dispose();
+            return;
         }
 
-        foreach (var item in counters)
+        foreach (var counters in paths.Values)
+            foreach (var reading in counters.Values)
+                reading.Value = reading.Counter.Read();
+    }
+
+    private static void Reconcile(string wildcard, Dictionary<string, Reading> counters, PdhQuery query)
+    {
+        var current = new HashSet<string>(Native.ExpandWildcardPath(wildcard), StringComparer.OrdinalIgnoreCase);
+        foreach (var path in counters.Keys)
         {
-            if (!results.TryGetValue(item.Name, out var group))
-                continue;
-
-            var instance = normalizeInstance(ExtractInstance(item.Counter.Path));
-            if (string.IsNullOrWhiteSpace(instance)) continue;
-            group.InstanceCounts[instance] = group.InstanceCounts.TryGetValue(instance, out var count) ? count + 1 : 1;
-            var value = item.Counter.Read();
-            if (double.IsNaN(value)) continue;
-            group.Values[instance] = group.Values.TryGetValue(instance, out var prior) ? prior + value : value;
+            if (current.Contains(path)) continue;
+            Native.PdhRemoveCounter(counters[path].Counter.Handle);
+            counters.Remove(path);
         }
 
+        foreach (var path in current)
+        {
+            if (counters.ContainsKey(path)) continue;
+            var open = path.IndexOf('(');
+            var close = path.LastIndexOf(')');
+            if (open < 0 || close <= open + 1) continue;
+            if (query.TryAdd(path) is { } counter)
+                counters.Add(path, new Reading(counter, path[(open + 1)..close]));
+        }
+    }
+
+    public Dictionary<string, PdhWildcardGroupResult> ReadMany(
+        (string Name, string Path)[] specs, Func<string, string> normalizeInstance)
+    {
+        var results = new Dictionary<string, PdhWildcardGroupResult>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, path) in specs)
+        {
+            if (!results.TryGetValue(name, out var group))
+            {
+                group = new(new(StringComparer.OrdinalIgnoreCase), new(StringComparer.OrdinalIgnoreCase));
+                results.Add(name, group);
+            }
+
+            foreach (var reading in paths[path].Values)
+            {
+                var instance = normalizeInstance(reading.Instance);
+                if (string.IsNullOrWhiteSpace(instance)) continue;
+                group.InstanceCounts[instance] = group.InstanceCounts.GetValueOrDefault(instance) + 1;
+                if (!double.IsNaN(reading.Value))
+                    group.Values[instance] = group.Values.GetValueOrDefault(instance) + reading.Value;
+            }
+        }
         return results;
     }
 
-    private static string ExtractInstance(string counterPath)
+    public void Dispose()
     {
-        var open = counterPath.IndexOf('(');
-        if (open < 0) return string.Empty;
-        var close = counterPath.IndexOf(')', open + 1);
-        if (close < 0 || close <= open + 1) return string.Empty;
-        return counterPath.Substring(open + 1, close - open - 1);
+        query?.Dispose();
+        query = null;
+        lastExpansion = null;
+        foreach (var counters in paths.Values)
+            counters.Clear();
     }
 
-    private static string NormalizeDefaultInstance(string instance)
+    private sealed class Reading(Counter counter, string instance)
     {
-        var value = instance.Trim();
-        var colon = value.IndexOf(':');
-        if (colon > 0) value = value[..colon];
-        var dash = value.IndexOf(" - ", StringComparison.Ordinal);
-        if (dash > 0) value = value[..dash];
-        var slash = value.IndexOf('/');
-        if (slash > 0) value = value[..slash];
-        return value.Trim();
+        public Counter Counter { get; } = counter;
+        public string Instance { get; } = instance;
+        public double Value { get; set; } = double.NaN;
     }
 }
 
 internal sealed record PdhWildcardGroupResult(Dictionary<string, double> Values, Dictionary<string, int> InstanceCounts);
-

@@ -41,7 +41,8 @@ internal sealed record Counter(nint Handle, string Path)
     public double Read()
     {
         var status = Native.PdhGetFormattedCounterValue(Handle, Native.PDH_FMT_DOUBLE, out _, out var value);
-        if (status != 0 || value.CStatus != 0)
+        // PDH_CSTATUS_VALID_DATA and PDH_CSTATUS_NEW_DATA are both usable.
+        if (status != 0 || value.CStatus > 1)
             return double.NaN;
         return value.DoubleValue;
     }
@@ -66,6 +67,9 @@ internal static partial class Native
 
     [LibraryImport("pdh.dll")]
     public static partial int PdhCollectQueryData(nint query);
+
+    [LibraryImport("pdh.dll")]
+    public static partial int PdhRemoveCounter(nint counter);
 
     [LibraryImport("pdh.dll")]
     public static partial int PdhGetFormattedCounterValue(nint counter, uint format, out uint type, out PdhFmtCounterValue value);

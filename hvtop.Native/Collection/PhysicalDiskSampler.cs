@@ -2,20 +2,21 @@ namespace hvtop.Native;
 
 internal static class PhysicalDiskSampler
 {
-    public static PhysicalDiskRow[] Read(string hostName)
+    internal static readonly (string Name, string Path)[] Counters =
+    [
+        ("bytes", @"\PhysicalDisk(*)\Disk Bytes/sec"),
+        ("read-bytes", @"\PhysicalDisk(*)\Disk Read Bytes/sec"),
+        ("write-bytes", @"\PhysicalDisk(*)\Disk Write Bytes/sec"),
+        ("iops", @"\PhysicalDisk(*)\Disk Transfers/sec"),
+        ("read-iops", @"\PhysicalDisk(*)\Disk Reads/sec"),
+        ("write-iops", @"\PhysicalDisk(*)\Disk Writes/sec"),
+        ("queue", @"\PhysicalDisk(*)\Current Disk Queue Length"),
+        ("latency", @"\PhysicalDisk(*)\Avg. Disk sec/Transfer")
+    ];
+
+    public static PhysicalDiskRow[] Read(PdhWildcardReader reader, string hostName, PhysicalDiskInventory disks)
     {
-        var values = PdhWildcardReader.ReadMany(
-            [
-                ("bytes", @"\PhysicalDisk(*)\Disk Bytes/sec"),
-                ("read-bytes", @"\PhysicalDisk(*)\Disk Read Bytes/sec"),
-                ("write-bytes", @"\PhysicalDisk(*)\Disk Write Bytes/sec"),
-                ("iops", @"\PhysicalDisk(*)\Disk Transfers/sec"),
-                ("read-iops", @"\PhysicalDisk(*)\Disk Reads/sec"),
-                ("write-iops", @"\PhysicalDisk(*)\Disk Writes/sec"),
-                ("queue", @"\PhysicalDisk(*)\Current Disk Queue Length"),
-                ("latency", @"\PhysicalDisk(*)\Avg. Disk sec/Transfer")
-            ],
-            NormalizeInstance);
+        var values = reader.ReadMany(Counters, NormalizeInstance);
 
         var names = values
             .Values
@@ -28,7 +29,7 @@ internal static class PhysicalDiskSampler
         return names
             .Select(name =>
             {
-                var inventory = PhysicalDiskInventory.Find(name);
+                var inventory = disks.Find(name);
                 var readIo = Read(values, "read-bytes", name) / 1024d / 1024d;
                 var writeIo = Read(values, "write-bytes", name) / 1024d / 1024d;
                 var totalIo = Read(values, "bytes", name) / 1024d / 1024d;

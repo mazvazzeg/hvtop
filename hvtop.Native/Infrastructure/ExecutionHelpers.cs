@@ -26,7 +26,10 @@ internal static class PowerShellRunner
     public static bool TryRun(string command, int timeoutMs, out string output)
         => TryRun(command, timeoutMs, out output, out _, out _, out _);
 
-    public static bool TryRun(string command, int timeoutMs, out string output, out string error, out int exitCode, out bool timedOut)
+    public static bool TryRun(string command, int timeoutMs, out string output, CancellationToken token)
+        => TryRun(command, timeoutMs, out output, out _, out _, out _, token);
+
+    public static bool TryRun(string command, int timeoutMs, out string output, out string error, out int exitCode, out bool timedOut, CancellationToken token = default)
     {
         using var process = new Process();
         process.StartInfo.FileName = "powershell.exe";
@@ -39,7 +42,13 @@ internal static class PowerShellRunner
         process.StartInfo.StandardOutputEncoding = Encoding.UTF8;
         process.StartInfo.StandardErrorEncoding = Encoding.UTF8;
         process.StartInfo.CreateNoWindow = true;
+        token.ThrowIfCancellationRequested();
         process.Start();
+        using var cancellation = token.Register(() =>
+        {
+            try { process.Kill(true); } catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        });
 
         var stdoutTask = process.StandardOutput.ReadToEndAsync();
         var stderrTask = process.StandardError.ReadToEndAsync();

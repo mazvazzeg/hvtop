@@ -2,33 +2,22 @@ namespace hvtop.Native;
 
 internal sealed class HyperVVmSampler
 {
-    private static readonly string[] CpuCounters =
+    internal static readonly (string Name, string Path)[] Counters =
     [
-        @"\Hyper-V Hypervisor Virtual Processor(*)\% Guest Run Time",
-        @"\Hyper-V Hypervisor Virtual Processor(*)\% Total Run Time"
+        ("cpu-guest", @"\Hyper-V Hypervisor Virtual Processor(*)\% Guest Run Time"),
+        ("cpu-total", @"\Hyper-V Hypervisor Virtual Processor(*)\% Total Run Time"),
+        ("assigned-mem", @"\Hyper-V Dynamic Memory VM(*)\Physical Memory"),
+        ("visible-mem", @"\Hyper-V Dynamic Memory VM(*)\Guest Visible Physical Memory"),
+        ("net", @"\Hyper-V Virtual Network Adapter(*)\Bytes/sec"),
+        ("read-bytes", @"\Hyper-V Virtual Storage Device(*)\Read Bytes/sec"),
+        ("write-bytes", @"\Hyper-V Virtual Storage Device(*)\Write Bytes/sec"),
+        ("read-ops", @"\Hyper-V Virtual Storage Device(*)\Read Operations/Sec"),
+        ("write-ops", @"\Hyper-V Virtual Storage Device(*)\Write Operations/Sec")
     ];
 
-    private static readonly string[] MemoryCounters =
-    [
-        @"\Hyper-V Dynamic Memory VM(*)\Physical Memory",
-        @"\Hyper-V Dynamic Memory VM(*)\Guest Visible Physical Memory"
-    ];
-
-    public VmRow[] Collect(RollingHistory history, string hostName, HyperVInventoryVm[] inventoryVms)
+    public VmRow[] Collect(PdhWildcardReader reader, RollingHistory history, string hostName, HyperVInventoryVm[] inventoryVms)
     {
-        var vmValues = PdhWildcardReader.ReadMany(
-            [
-                ("cpu-guest", CpuCounters[0]),
-                ("cpu-total", CpuCounters[1]),
-                ("assigned-mem", @"\Hyper-V Dynamic Memory VM(*)\Physical Memory"),
-                ("visible-mem", @"\Hyper-V Dynamic Memory VM(*)\Guest Visible Physical Memory"),
-                ("net", @"\Hyper-V Virtual Network Adapter(*)\Bytes/sec"),
-                ("read-bytes", @"\Hyper-V Virtual Storage Device(*)\Read Bytes/sec"),
-                ("write-bytes", @"\Hyper-V Virtual Storage Device(*)\Write Bytes/sec"),
-                ("read-ops", @"\Hyper-V Virtual Storage Device(*)\Read Operations/Sec"),
-                ("write-ops", @"\Hyper-V Virtual Storage Device(*)\Write Operations/Sec")
-            ],
-            NormalizeVmCounterInstance);
+        var vmValues = reader.ReadMany(Counters, NormalizeVmCounterInstance);
         var cpuGroup = vmValues["cpu-guest"].Values.Count > 0 ? vmValues["cpu-guest"] : vmValues["cpu-total"];
         var cpu = cpuGroup.Values;
         var cpuInstanceCounts = cpuGroup.InstanceCounts;
@@ -139,16 +128,6 @@ internal sealed class HyperVVmSampler
 
     private static string FormatVersion(string? version)
         => string.IsNullOrWhiteSpace(version) ? "n/a" : version.Trim();
-
-    private static Dictionary<string, double> ReadFirst(string[] paths, Func<string, string> normalizeInstance)
-    {
-        foreach (var path in paths)
-        {
-            var values = PdhWildcardReader.Read(path, normalizeInstance);
-            if (values.Count > 0) return values;
-        }
-        return new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-    }
 
     private static double Get(Dictionary<string, double> values, string key)
         => values.TryGetValue(key, out var value) && !double.IsNaN(value) ? value : 0;

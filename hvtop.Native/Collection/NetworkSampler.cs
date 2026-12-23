@@ -4,12 +4,12 @@ internal sealed class NetworkSampler
 {
     private readonly ConcurrentDictionary<string, InterfaceCounterSnapshot> previous = new();
 
-    public AdapterRate[] Sample()
+    public AdapterRate[] Sample(PdhWildcardReader reader)
     {
         var now = DateTime.UtcNow;
-        var pdhRates = NetworkPdhSampler.Read();
-        var hyperVAdapterRates = HyperVNetworkPdhSampler.ReadAdapterRates();
-        var rdmaRates = RdmaPdhSampler.Read();
+        var pdhRates = NetworkPdhSampler.Read(reader);
+        var hyperVAdapterRates = HyperVNetworkPdhSampler.ReadAdapterRates(reader);
+        var rdmaRates = RdmaPdhSampler.Read(reader);
         return ReadInterfaceRows()
             .Where(row => row.Type != Native.IF_TYPE_SOFTWARE_LOOPBACK)
             .Select(row => TryRead(row, now, pdhRates, hyperVAdapterRates, rdmaRates, out var rate) ? rate : null)
@@ -179,16 +179,17 @@ internal sealed class NetworkSampler
 
 internal static class NetworkPdhSampler
 {
+    internal static readonly (string Name, string Path)[] Counters =
+    [
+        ("rx", @"\Network Interface(*)\Bytes Received/sec"),
+        ("tx", @"\Network Interface(*)\Bytes Sent/sec")
+    ];
+
     public static NetworkPdhRate[] LastRates { get; private set; } = [];
 
-    public static NetworkPdhRate[] Read()
+    public static NetworkPdhRate[] Read(PdhWildcardReader reader)
     {
-        var values = PdhWildcardReader.ReadMany(
-            [
-                ("rx", @"\Network Interface(*)\Bytes Received/sec"),
-                ("tx", @"\Network Interface(*)\Bytes Sent/sec")
-            ],
-            NormalizeInstance);
+        var values = reader.ReadMany(Counters, NormalizeInstance);
         var rx = values["rx"].Values;
         var tx = values["tx"].Values;
         var rates = rx.Keys
@@ -261,14 +262,19 @@ internal static class RdmaPdhSampler
 {
     public static RdmaPdhRate[] LastRates { get; private set; } = [];
 
-    public static RdmaPdhRate[] Read()
+    internal static readonly (string Name, string Path)[] Counters =
+    [
+        ("rx", @"\RDMA Activity(*)\RDMA Inbound Bytes/sec"),
+        ("rx-alt", @"\RDMA Activity(*)\Inbound bytes/sec"),
+        ("tx", @"\RDMA Activity(*)\RDMA Outbound Bytes/sec"),
+        ("tx-alt", @"\RDMA Activity(*)\Outbound bytes/sec")
+    ];
+
+    public static RdmaPdhRate[] Read(PdhWildcardReader reader)
     {
-        var rx = ReadFirstAvailable(
-            @"\RDMA Activity(*)\RDMA Inbound Bytes/sec",
-            @"\RDMA Activity(*)\Inbound bytes/sec");
-        var tx = ReadFirstAvailable(
-            @"\RDMA Activity(*)\RDMA Outbound Bytes/sec",
-            @"\RDMA Activity(*)\Outbound bytes/sec");
+        var values = reader.ReadMany(Counters, NormalizeInstance);
+        var rx = values["rx"].Values.Count > 0 ? values["rx"].Values : values["rx-alt"].Values;
+        var tx = values["tx"].Values.Count > 0 ? values["tx"].Values : values["tx-alt"].Values;
         var rates = rx.Keys
             .Concat(tx.Keys)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -279,18 +285,6 @@ internal static class RdmaPdhSampler
             .ToArray();
         LastRates = rates;
         return rates;
-    }
-
-    private static Dictionary<string, double> ReadFirstAvailable(params string[] paths)
-    {
-        foreach (var path in paths)
-        {
-            var values = PdhWildcardReader.Read(path, NormalizeInstance);
-            if (values.Count > 0)
-                return values;
-        }
-
-        return new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
     }
 
     public static bool TryMatch(RdmaPdhRate[] rates, string alias, string description, out RdmaPdhRate rate)
@@ -349,13 +343,19 @@ internal sealed record RdmaPdhRate(string Instance, double ReceivedBytesPerSecon
 
 internal static class HyperVNetworkPdhSampler
 {
-    public static HyperVNetworkPdhRate[] ReadAdapterRates()
-        => ReadFamily(
-                "Hyper-V Virtual Network Adapter",
-                @"\Hyper-V Virtual Network Adapter(*)\Bytes/sec",
-                @"\Hyper-V Virtual Network Adapter(*)\Bytes Received/sec",
-                @"\Hyper-V Virtual Network Adapter(*)\Bytes Sent/sec")
-            .Rates;
+    internal const string Adapter = "Hyper-V Virtual Network Adapter";
+    internal const string Switch = "Hyper-V Virtual Switch";
+    internal const string Port = "Hyper-V Virtual Switch Port";
+
+    internal static (string Name, string Path)[] Counters(string family) =>
+    [
+        ("total", $@"\{family}(*)\Bytes/sec"),
+        ("rx", $@"\{family}(*)\Bytes Received/sec"),
+        ("tx", $@"\{family}(*)\Bytes Sent/sec")
+    ];
+
+    public static HyperVNetworkPdhRate[] ReadAdapterRates(PdhWildcardReader reader)
+        => ReadFamily(reader, Adapter).Rates;
 
     public static bool TryMatchAdapter(HyperVNetworkPdhRate[] rates, string alias, string description, out HyperVNetworkPdhRate rate)
     {
@@ -391,14 +391,9 @@ internal static class HyperVNetworkPdhSampler
         return false;
     }
 
-    public static Dictionary<string, HyperVNetworkPdhRate> ReadSwitchRates()
+    public static Dictionary<string, HyperVNetworkPdhRate> ReadSwitchRates(PdhWildcardReader reader)
     {
-        return ReadFamily(
-                "Hyper-V Virtual Switch",
-                @"\Hyper-V Virtual Switch(*)\Bytes/sec",
-                @"\Hyper-V Virtual Switch(*)\Bytes Received/sec",
-                @"\Hyper-V Virtual Switch(*)\Bytes Sent/sec")
-            .Rates
+        return ReadFamily(reader, Switch).Rates
             .GroupBy(rate => rate.Instance, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(
                 group => group.Key,
@@ -406,35 +401,12 @@ internal static class HyperVNetworkPdhSampler
                 StringComparer.OrdinalIgnoreCase);
     }
 
-    public static HyperVNetworkPdhFamily[] Read()
-        =>
-        [
-            ReadFamily(
-                "Hyper-V Virtual Switch",
-                @"\Hyper-V Virtual Switch(*)\Bytes/sec",
-                @"\Hyper-V Virtual Switch(*)\Bytes Received/sec",
-                @"\Hyper-V Virtual Switch(*)\Bytes Sent/sec"),
-            ReadFamily(
-                "Hyper-V Virtual Switch Port",
-                @"\Hyper-V Virtual Switch Port(*)\Bytes/sec",
-                @"\Hyper-V Virtual Switch Port(*)\Bytes Received/sec",
-                @"\Hyper-V Virtual Switch Port(*)\Bytes Sent/sec"),
-            ReadFamily(
-                "Hyper-V Virtual Network Adapter",
-                @"\Hyper-V Virtual Network Adapter(*)\Bytes/sec",
-                @"\Hyper-V Virtual Network Adapter(*)\Bytes Received/sec",
-                @"\Hyper-V Virtual Network Adapter(*)\Bytes Sent/sec")
-        ];
+    public static HyperVNetworkPdhFamily[] Read(PdhWildcardReader reader)
+        => [ReadFamily(reader, Switch), ReadFamily(reader, Port), ReadFamily(reader, Adapter)];
 
-    private static HyperVNetworkPdhFamily ReadFamily(string name, string totalPath, string rxPath, string txPath)
+    private static HyperVNetworkPdhFamily ReadFamily(PdhWildcardReader reader, string name)
     {
-        var values = PdhWildcardReader.ReadMany(
-            [
-                ("total", totalPath),
-                ("rx", rxPath),
-                ("tx", txPath)
-            ],
-            NormalizeInstance);
+        var values = reader.ReadMany(Counters(name), NormalizeInstance);
         var total = values["total"].Values;
         var rx = values["rx"].Values;
         var tx = values["tx"].Values;

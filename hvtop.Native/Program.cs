@@ -15,7 +15,7 @@ namespace hvtop.Native;
 internal static class Program
 {
 #if RDC
-    public const string DisplayVersion = "0.9.2-rdc+20260805.0224";
+    public const string DisplayVersion = "0.9.3-rdc+20261224.0226";
     public const string AppName = "hvtop-rdc";
 
     public static async Task<int> Main(string[] args)
@@ -213,7 +213,7 @@ internal static class Program
     }
 
 #else
-    public const string DisplayVersion = "0.9.2+20260805.0224";
+    public const string DisplayVersion = "0.9.3+20261224.0226";
     public const string AppName = "hvtop";
 
     public static async Task<int> Main(string[] args)
@@ -262,7 +262,7 @@ internal static class Program
 
         try
         {
-            var ui = new Tui(state, options);
+            var ui = new Tui(state, options, collector.MissingAdmin);
             ui.Run(cts);
         }
         finally
@@ -270,7 +270,7 @@ internal static class Program
             if (options.RemoteCollectors)
             {
                 state.SetRdcStatus("stopping");
-                try { new Tui(state, options).RenderOnce(); } catch { }
+                try { new Tui(state, options, collector.MissingAdmin).RenderOnce(); } catch { }
             }
 
             cts.Cancel();

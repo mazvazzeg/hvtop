@@ -203,6 +203,12 @@ hvtop separates live counters from slower discovery work:
   CPU and memory, logical and physical disk throughput/IOPS/queue depth/latency,
   VM CPU/memory/I/O/network counters, Hyper-V virtual switch counters, physical
   NIC counters, and RDMA activity counters.
+- Wildcard PDH counters share a persistent query. Instance lists refresh every
+  10 seconds or when you press `r` to rescan.
+- Physical disk and SMB inventory refresh in the background. Live counters can
+  appear before inventory details. During a refresh, hvtop keeps the last
+  successful inventory available. The one-shot `--smoke` check waits for both
+  initial inventory attempts.
 - Host CPU utilization is calculated from the individual logical-processor
   instances of `Processor Information(*)\% Processor Time`, excluding grouped
   `_Total` instances. This avoids undercounting or overcounting on systems where
@@ -223,7 +229,8 @@ hvtop separates live counters from slower discovery work:
   `Win32_ComputerSystem`, and `Win32_SCSIController`.
 - Windows software RAID membership detection uses `diskpart` (`list volume` and
   `detail volume`) during inventory refresh, then joins the detected set
-  membership to physical disk rows.
+  membership to physical disk rows. Without administrator privileges, hvtop
+  skips `diskpart` and shows a warning in the TUI and Events pane.
 - SMB discovery uses PowerShell-hosted `Get-SmbServerConfiguration`,
   `Get-SmbShare`, `Get-SmbSession`, and `Get-SmbOpenFile`. SMB share live
   counters use PDH/perflib `SMB Server Shares` counters. Per-client receive and

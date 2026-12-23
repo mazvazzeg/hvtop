@@ -2,16 +2,17 @@ namespace hvtop.Native;
 
 internal static class VirtualDiskCounterSampler
 {
-    public static Dictionary<string, VirtualDiskStats> Read()
+    internal static readonly (string Name, string Path)[] Counters =
+    [
+        ("read-bytes", @"\Hyper-V Virtual Storage Device(*)\Read Bytes/sec"),
+        ("write-bytes", @"\Hyper-V Virtual Storage Device(*)\Write Bytes/sec"),
+        ("read-ops", @"\Hyper-V Virtual Storage Device(*)\Read Operations/Sec"),
+        ("write-ops", @"\Hyper-V Virtual Storage Device(*)\Write Operations/Sec")
+    ];
+
+    public static Dictionary<string, VirtualDiskStats> Read(PdhWildcardReader reader)
     {
-        var values = PdhWildcardReader.ReadMany(
-            [
-                ("read-bytes", @"\Hyper-V Virtual Storage Device(*)\Read Bytes/sec"),
-                ("write-bytes", @"\Hyper-V Virtual Storage Device(*)\Write Bytes/sec"),
-                ("read-ops", @"\Hyper-V Virtual Storage Device(*)\Read Operations/Sec"),
-                ("write-ops", @"\Hyper-V Virtual Storage Device(*)\Write Operations/Sec")
-            ],
-            NormalizeDiskCounterInstance);
+        var values = reader.ReadMany(Counters, NormalizeDiskCounterInstance);
         var readBytes = values["read-bytes"].Values;
         var writeBytes = values["write-bytes"].Values;
         var readOps = values["read-ops"].Values;
@@ -38,14 +39,15 @@ internal sealed record VirtualDiskStats(double ReadMbps, double ReadIops, double
 
 internal static class VirtualNetworkCounterSampler
 {
-    public static Dictionary<string, VirtualNetworkStats> Read()
+    internal static readonly (string Name, string Path)[] Counters =
+    [
+        ("rx", @"\Hyper-V Virtual Network Adapter(*)\Bytes Received/sec"),
+        ("tx", @"\Hyper-V Virtual Network Adapter(*)\Bytes Sent/sec")
+    ];
+
+    public static Dictionary<string, VirtualNetworkStats> Read(PdhWildcardReader reader)
     {
-        var values = PdhWildcardReader.ReadMany(
-            [
-                ("rx", @"\Hyper-V Virtual Network Adapter(*)\Bytes Received/sec"),
-                ("tx", @"\Hyper-V Virtual Network Adapter(*)\Bytes Sent/sec")
-            ],
-            NormalizeNetworkCounterInstance);
+        var values = reader.ReadMany(Counters, NormalizeNetworkCounterInstance);
         var rx = values["rx"].Values;
         var tx = values["tx"].Values;
         var keys = new HashSet<string>(rx.Keys.Concat(tx.Keys), StringComparer.OrdinalIgnoreCase);

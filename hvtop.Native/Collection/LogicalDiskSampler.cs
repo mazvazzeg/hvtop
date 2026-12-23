@@ -2,6 +2,18 @@ namespace hvtop.Native;
 
 internal static class LogicalDiskSampler
 {
+    internal static readonly (string Name, string Path)[] Counters =
+    [
+        ("bytes", @"\LogicalDisk(*)\Disk Bytes/sec"),
+        ("read-bytes", @"\LogicalDisk(*)\Disk Read Bytes/sec"),
+        ("write-bytes", @"\LogicalDisk(*)\Disk Write Bytes/sec"),
+        ("iops", @"\LogicalDisk(*)\Disk Transfers/sec"),
+        ("read-iops", @"\LogicalDisk(*)\Disk Reads/sec"),
+        ("write-iops", @"\LogicalDisk(*)\Disk Writes/sec"),
+        ("queue", @"\LogicalDisk(*)\Current Disk Queue Length"),
+        ("latency", @"\LogicalDisk(*)\Avg. Disk sec/Transfer")
+    ];
+
     private static readonly Dictionary<string, double> DiskBytes = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, double> DiskReadBytes = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, double> DiskWriteBytes = new(StringComparer.OrdinalIgnoreCase);
@@ -11,20 +23,9 @@ internal static class LogicalDiskSampler
     private static readonly Dictionary<string, double> Queue = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, double> Latency = new(StringComparer.OrdinalIgnoreCase);
 
-    public static void Refresh()
+    public static void Refresh(PdhWildcardReader reader)
     {
-        var values = PdhWildcardReader.ReadMany(
-            [
-                ("bytes", @"\LogicalDisk(*)\Disk Bytes/sec"),
-                ("read-bytes", @"\LogicalDisk(*)\Disk Read Bytes/sec"),
-                ("write-bytes", @"\LogicalDisk(*)\Disk Write Bytes/sec"),
-                ("iops", @"\LogicalDisk(*)\Disk Transfers/sec"),
-                ("read-iops", @"\LogicalDisk(*)\Disk Reads/sec"),
-                ("write-iops", @"\LogicalDisk(*)\Disk Writes/sec"),
-                ("queue", @"\LogicalDisk(*)\Current Disk Queue Length"),
-                ("latency", @"\LogicalDisk(*)\Avg. Disk sec/Transfer")
-            ],
-            NormalizeInstance);
+        var values = reader.ReadMany(Counters, NormalizeInstance);
 
         Replace(DiskBytes, values["bytes"].Values);
         Replace(DiskReadBytes, values["read-bytes"].Values);

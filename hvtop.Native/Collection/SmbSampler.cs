@@ -2,14 +2,17 @@ namespace hvtop.Native;
 
 internal static class SmbSampler
 {
-    private static readonly object Gate = new();
-    private static DateTime lastInventoryAt = DateTime.MinValue;
-    private static SmbInventory inventory = SmbInventory.Empty;
+    internal static readonly (string Name, string Path)[] Counters =
+    [
+        ("data", @"\SMB Server Shares(*)\Data Bytes/sec"),
+        ("read", @"\SMB Server Shares(*)\Read Bytes/sec"),
+        ("write", @"\SMB Server Shares(*)\Write Bytes/sec"),
+        ("requests", @"\SMB Server Shares(*)\Requests/sec")
+    ];
 
-    public static SmbSample Read(string hostName, string serverVersion, TimeSpan? uptime)
+    public static SmbSample Read(PdhWildcardReader reader, string hostName, string serverVersion, TimeSpan? uptime, SmbInventory currentInventory)
     {
-        var currentInventory = EnsureInventory();
-        var shareCounters = ReadShareCounters();
+        var shareCounters = ReadShareCounters(reader);
         var clientTraffic = SmbTcpConnectionSampler.Read();
 
         var shares = currentInventory.Shares
@@ -120,20 +123,7 @@ internal static class SmbSampler
         return new SmbSample([host], shares, clients, openFiles);
     }
 
-    private static SmbInventory EnsureInventory()
-    {
-        lock (Gate)
-        {
-            if (DateTime.UtcNow - lastInventoryAt < TimeSpan.FromSeconds(10))
-                return inventory;
-
-            inventory = ReadInventory();
-            lastInventoryAt = DateTime.UtcNow;
-            return inventory;
-        }
-    }
-
-    private static SmbInventory ReadInventory()
+    public static SmbInventory ReadInventory(CancellationToken token)
     {
         const string script =
             "function _hvprop($o,$n){ try { $p=$o.PSObject.Properties[$n]; if($p){ [string]$p.Value } else { '' } } catch { '' } }; " +
@@ -148,28 +138,21 @@ internal static class SmbSampler
             "$smbver=if($dialects.Count -gt 0){ ($dialects | Sort-Object -Unique) -join ',' } elseif($cfg){ 'server' } else { 'n/a' }; " +
             "[pscustomobject]@{Available=[bool]($cfg -or $shares.Count -gt 0 -or $sessions.Count -gt 0 -or $files.Count -gt 0); SmbVersion=$smbver; Features=($features -join ', '); Shares=$shares; Sessions=$sessions; OpenFiles=$files} | ConvertTo-Json -Depth 6 -Compress";
 
-        if (!PowerShellRunner.TryRun(script, 8000, out var output) || string.IsNullOrWhiteSpace(output))
-            return SmbInventory.Empty;
+        if (!PowerShellRunner.TryRun(script, 8000, out var output, token) || string.IsNullOrWhiteSpace(output))
+            throw new InvalidOperationException("PowerShell failed or timed out");
 
-        try
-        {
-            using var doc = JsonDocument.Parse(output);
-            var root = doc.RootElement;
-            var shares = ReadShares(root);
-            var sessions = ReadSessions(root);
-            var files = ReadOpenFiles(root);
-            return new SmbInventory(
-                ReadBool(root, "Available"),
-                ReadString(root, "SmbVersion", "n/a"),
-                ReadString(root, "Features", "n/a"),
-                shares,
-                sessions,
-                files);
-        }
-        catch
-        {
-            return SmbInventory.Empty;
-        }
+        using var doc = JsonDocument.Parse(output);
+        var root = doc.RootElement;
+        var shares = ReadShares(root);
+        var sessions = ReadSessions(root);
+        var files = ReadOpenFiles(root);
+        return new SmbInventory(
+            ReadBool(root, "Available"),
+            ReadString(root, "SmbVersion", "n/a"),
+            ReadString(root, "Features", "n/a"),
+            shares,
+            sessions,
+            files);
     }
 
     private static SmbShareInventory[] ReadShares(JsonElement root)
@@ -237,18 +220,11 @@ internal static class SmbSampler
         return false;
     }
 
-    private static SmbCounterMap ReadShareCounters()
+    private static SmbCounterMap ReadShareCounters(PdhWildcardReader reader)
     {
         try
         {
-            var values = PdhWildcardReader.ReadMany(
-                [
-                    ("data", @"\SMB Server Shares(*)\Data Bytes/sec"),
-                    ("read", @"\SMB Server Shares(*)\Read Bytes/sec"),
-                    ("write", @"\SMB Server Shares(*)\Write Bytes/sec"),
-                    ("requests", @"\SMB Server Shares(*)\Requests/sec")
-                ],
-                NormalizeShareInstance);
+            var values = reader.ReadMany(Counters, NormalizeShareInstance);
 
             return new SmbCounterMap(
                 values.GetValueOrDefault("data")?.Values ?? [],

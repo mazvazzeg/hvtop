@@ -187,8 +187,7 @@ internal sealed class HyperVTopology
         if (!PowerShellRunner.TryRun(script, 20000, out var output))
             return new(StringComparer.OrdinalIgnoreCase);
 
-        var storageCounters = VirtualDiskCounterSampler.Read();
-        return ParseVmDiskJson(output, disks, storageCounters);
+        return ParseVmDiskJson(output, disks);
     }
 
     private static Dictionary<string, VDiskRow[]> AddCheckpointDiskFallback(
@@ -206,13 +205,12 @@ internal sealed class HyperVTopology
         if (missingPaths.Length == 0)
             return diskMap;
 
-        var storageCounters = VirtualDiskCounterSampler.Read();
         return diskMap
             .Concat(missingPaths
                 .GroupBy(item => item.VmName, StringComparer.OrdinalIgnoreCase)
                 .Select(group => new KeyValuePair<string, VDiskRow[]>(
                     group.Key,
-                    group.Select(item => BuildVDiskRow(item.Path, disks, storageCounters)).ToArray())))
+                    group.Select(item => BuildVDiskRow(item.Path, disks)).ToArray())))
             .GroupBy(kvp => kvp.Key, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(
                 g => g.Key,
@@ -376,7 +374,7 @@ internal sealed class HyperVTopology
         }
     }
 
-    private static Dictionary<string, VDiskRow[]> ParseVmDiskJson(string json, DiskRow[] disks, Dictionary<string, VirtualDiskStats> storageCounters)
+    private static Dictionary<string, VDiskRow[]> ParseVmDiskJson(string json, DiskRow[] disks)
     {
         if (string.IsNullOrWhiteSpace(json))
             return new(StringComparer.OrdinalIgnoreCase);
@@ -402,7 +400,7 @@ internal sealed class HyperVTopology
                 .ToDictionary(
                     group => group.Key,
                     group => group
-                        .Select(row => BuildVDiskRow(row.Path, disks, storageCounters))
+                        .Select(row => BuildVDiskRow(row.Path, disks))
                         .DistinctBy(row => string.IsNullOrWhiteSpace(row.Path) ? row.Name : row.Path, StringComparer.OrdinalIgnoreCase)
                         .OrderBy(row => row.Name, StringComparer.OrdinalIgnoreCase)
                         .ToArray(),
@@ -414,19 +412,15 @@ internal sealed class HyperVTopology
         }
     }
 
-    private static VDiskRow BuildVDiskRow(string path, DiskRow[] disks, Dictionary<string, VirtualDiskStats> storageCounters)
+    private static VDiskRow BuildVDiskRow(string path, DiskRow[] disks)
     {
         var diskName = Path.GetFileName(path);
-        var stats = HyperVNaming.ResolveDiskStats(storageCounters, path, diskName);
-        stats ??= new VirtualDiskStats(0, 0, 0, 0);
+        // Live rates are joined on the sampling thread, not during discovery.
         return new VDiskRow(
             string.IsNullOrWhiteSpace(diskName) ? path : diskName,
             path,
             ResolveStorageName(path, disks),
-            stats.ReadMbps,
-            stats.ReadIops,
-            stats.WriteMbps,
-            stats.WriteIops);
+            0, 0, 0, 0);
     }
 
     private static Dictionary<string, VmCheckpointRow[]> ParseCheckpointJson(string json)

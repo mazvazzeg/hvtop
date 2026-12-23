@@ -3,7 +3,15 @@ namespace hvtop.Native;
 internal sealed class Collector : IDisposable
 {
     private readonly Options options;
+    private readonly CancellationTokenSource inventoryStop = new();
+    private readonly InventoryCache<PhysicalDiskInventory> diskInventory = new(
+        PhysicalDiskInventory.Empty, TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(5), PhysicalDiskInventory.Load);
+    private readonly InventoryCache<SmbInventory> smbInventory = new(
+        SmbInventory.Empty, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10), SmbSampler.ReadInventory);
+    public bool MissingAdmin { get; }
+    public const string AdminWarning = "Not running as Administrator. DiskPart skipped; software RAID, Hyper-V and SMB details may be incomplete.";
     private readonly RollingHistory history;
+    private readonly PdhWildcardReader wildcards = new();
     private readonly PdhQuery pdh = new();
     private readonly NetworkSampler network = new();
     private readonly HostCpuSampler hostCpuSampler = new();
@@ -54,9 +62,28 @@ internal sealed class Collector : IDisposable
         diskQueue = pdh.Add(@"\LogicalDisk(_Total)\Current Disk Queue Length");
         diskLatencySeconds = pdh.Add(@"\LogicalDisk(_Total)\Avg. Disk sec/Transfer");
         pdh.Collect();
+        if (options.LocalCollectors)
+        {
+            wildcards.Register(NetworkPdhSampler.Counters);
+            wildcards.Register(RdmaPdhSampler.Counters);
+            wildcards.Register(HyperVNetworkPdhSampler.Counters(HyperVNetworkPdhSampler.Adapter));
+            wildcards.Register(HyperVNetworkPdhSampler.Counters(HyperVNetworkPdhSampler.Switch));
+            wildcards.Register(HyperVNetworkPdhSampler.Counters(HyperVNetworkPdhSampler.Port));
+            wildcards.Register(LogicalDiskSampler.Counters);
+            wildcards.Register(PhysicalDiskSampler.Counters);
+            wildcards.Register(HyperVVmSampler.Counters);
+            wildcards.Register(VirtualDiskCounterSampler.Counters);
+            wildcards.Register(VirtualNetworkCounterSampler.Counters);
+            wildcards.Register(SmbSampler.Counters);
+            wildcards.Collect(true);
+        }
         Thread.Sleep(250);
-        if (!ElevationChecker.IsElevated())
-            AddEvent("WARN", "hvtop is not running as Administrator. Hyper-V inventory and some counters may be unavailable.");
+        MissingAdmin = options.LocalCollectors && !ElevationChecker.IsElevated();
+        if (MissingAdmin)
+        {
+            AddEvent("WARN", AdminWarning);
+            Console.Error.WriteLine("WARN: " + AdminWarning);
+        }
         AddDiscoveryBanner();
     }
 
@@ -71,6 +98,13 @@ internal sealed class Collector : IDisposable
         {
             timings?.Add((name, Stopwatch.GetElapsedTime(started).TotalMilliseconds));
         }
+
+        // Smoke has only one snapshot; normal sampling never waits for discovery.
+        diskInventory.Start(refreshRequested, inventoryStop.Token);
+        smbInventory.Start(refreshRequested, inventoryStop.Token);
+        diskInventory.Poll(options.Smoke, error => AddEvent("WARN", $"Physical disk inventory: {error}"));
+        smbInventory.Poll(options.Smoke, error => AddEvent("WARN", $"SMB inventory: {error}"));
+        var inventoryRefreshing = diskInventory.Refreshing || smbInventory.Refreshing;
 
         var stepStarted = Stopwatch.GetTimestamp();
         pdh.Collect();
@@ -98,7 +132,11 @@ internal sealed class Collector : IDisposable
         Mark("host-pdh", stepStarted);
 
         stepStarted = Stopwatch.GetTimestamp();
-        var adapterRates = network.Sample();
+        wildcards.Collect(refreshRequested);
+        Mark("wildcard-pdh", stepStarted);
+
+        stepStarted = Stopwatch.GetTimestamp();
+        var adapterRates = network.Sample(wildcards);
         var visibleAdapterRates = adapterRates.Where(a => a.IsVisibleAdapter).ToArray();
         var hostNet = visibleAdapterRates.Where(a => a.IsUp).Sum(a => a.TotalBytesPerSecond + a.RdmaTotalBytesPerSecond) / 1024 / 1024;
         Mark("network", stepStarted);
@@ -128,11 +166,11 @@ internal sealed class Collector : IDisposable
         Mark("inventory-read", stepStarted);
 
         stepStarted = Stopwatch.GetTimestamp();
-        LogicalDiskSampler.Refresh();
+        LogicalDiskSampler.Refresh(wildcards);
         Mark("logical-disk-refresh", stepStarted);
 
         stepStarted = Stopwatch.GetTimestamp();
-        var physicalDisks = PhysicalDiskSampler.Read(Environment.MachineName);
+        var physicalDisks = PhysicalDiskSampler.Read(wildcards, Environment.MachineName, diskInventory.Current);
         Mark("physical-disk-refresh", stepStarted);
 
         stepStarted = Stopwatch.GetTimestamp();
@@ -236,7 +274,7 @@ internal sealed class Collector : IDisposable
         Mark("adapter-rows", stepStarted);
 
         stepStarted = Stopwatch.GetTimestamp();
-        var vms = hyperV.Collect(history, host.Name, inventoryVms);
+        var vms = hyperV.Collect(wildcards, history, host.Name, inventoryVms);
         Mark("vm-counters", stepStarted);
         if (vms.Length == 0 && !inventory.IsRefreshing && !emptyVmInventoryLogged)
         {
@@ -245,7 +283,7 @@ internal sealed class Collector : IDisposable
         }
 
         stepStarted = Stopwatch.GetTimestamp();
-        var smb = SmbSampler.Read(host.Name, host.Version, host.Uptime);
+        var smb = SmbSampler.Read(wildcards, host.Name, host.Version, host.Uptime, smbInventory.Current);
         Mark("smb", stepStarted);
 
         stepStarted = Stopwatch.GetTimestamp();
@@ -271,7 +309,7 @@ internal sealed class Collector : IDisposable
 
         stepStarted = Stopwatch.GetTimestamp();
         MaybeLogNetworkDiagnostics(refreshRequested, adapterRates, adapters, vmTopologyResult.Switches);
-        MaybeLogPhysicalDiskDiagnostics(refreshRequested, physicalDisks);
+        MaybeLogPhysicalDiskDiagnostics(physicalDisks);
         var discovery = BuildDiscoveryProgress(host, vms, disks, adapters, networkSwitches);
         MaybeLogDiscoveryProgress(discovery, host, vms, disks, adapters, networkSwitches);
         Mark("diagnostics-discovery", stepStarted);
@@ -306,7 +344,7 @@ internal sealed class Collector : IDisposable
             MaybeAddSpikeEvent(host, disks);
             Mark("remote-events", stepStarted);
             MaybeAddCounterTiming(timings, sampleStarted);
-            return WithDebugCounterMetrics(new Snapshot(DateTime.Now, clusterResult.Clusters, hosts, vms, disks, physicalDisks, networkSwitches, adapters, smb.Hosts, smb.Shares, smb.Clients, smb.OpenFiles, events, mergedTopology, !initialDiscoveryComplete, inventory.IsRefreshing, topology.IsRefreshing, discovery, remote.StatusSummary));
+            return WithDebugCounterMetrics(new Snapshot(DateTime.Now, clusterResult.Clusters, hosts, vms, disks, physicalDisks, networkSwitches, adapters, smb.Hosts, smb.Shares, smb.Clients, smb.OpenFiles, events, mergedTopology, !initialDiscoveryComplete, inventory.IsRefreshing || inventoryRefreshing, topology.IsRefreshing, discovery, remote.StatusSummary));
         }
 
         stepStarted = Stopwatch.GetTimestamp();
@@ -325,7 +363,7 @@ internal sealed class Collector : IDisposable
         MaybeAddSpikeEvent(host, disks);
         Mark("remote-events", stepStarted);
         MaybeAddCounterTiming(timings, sampleStarted);
-        return WithDebugCounterMetrics(new Snapshot(DateTime.Now, clusterResult.Clusters, hosts, vms, disks, physicalDisks, networkSwitches, adapters, smb.Hosts, smb.Shares, smb.Clients, smb.OpenFiles, events, liveTopology, !initialDiscoveryComplete, inventory.IsRefreshing, topology.IsRefreshing, discovery, remote.StatusSummary));
+        return WithDebugCounterMetrics(new Snapshot(DateTime.Now, clusterResult.Clusters, hosts, vms, disks, physicalDisks, networkSwitches, adapters, smb.Hosts, smb.Shares, smb.Clients, smb.OpenFiles, events, liveTopology, !initialDiscoveryComplete, inventory.IsRefreshing || inventoryRefreshing, topology.IsRefreshing, discovery, remote.StatusSummary));
     }
 
     private void MaybeAddCounterTiming(List<(string Name, double Ms)>? timings, long sampleStarted)
@@ -608,9 +646,9 @@ internal sealed class Collector : IDisposable
     private static string MergeHostStatus(string metricStatus, string nodeStatus)
         => nodeStatus.Equals("HOT", StringComparison.OrdinalIgnoreCase) ? "HOT" : metricStatus;
 
-    private static NetworkSwitchRow[] BuildNetworkSwitches(string hostName, NetworkRow[] adapters, NetworkSwitchTopologyRow[] switches)
+    private NetworkSwitchRow[] BuildNetworkSwitches(string hostName, NetworkRow[] adapters, NetworkSwitchTopologyRow[] switches)
     {
-        var hyperVSwitchRates = HyperVNetworkPdhSampler.ReadSwitchRates();
+        var hyperVSwitchRates = HyperVNetworkPdhSampler.ReadSwitchRates(wildcards);
         var switchRows = switches.Length > 0
             ? switches
             : hyperVSwitchRates.Count > 0
@@ -802,11 +840,11 @@ internal sealed class Collector : IDisposable
         }).ToArray();
     }
 
-    private static VmTopologyRow[] EnrichTopologyWithLiveStats(VmTopologyRow[] topology)
+    private VmTopologyRow[] EnrichTopologyWithLiveStats(VmTopologyRow[] topology)
     {
         if (topology.Length == 0) return topology;
-        var liveDisks = VirtualDiskCounterSampler.Read();
-        var liveNetworks = VirtualNetworkCounterSampler.Read();
+        var liveDisks = VirtualDiskCounterSampler.Read(wildcards);
+        var liveNetworks = VirtualNetworkCounterSampler.Read(wildcards);
         return topology.Select(vm => vm with
         {
             Disks = vm.Disks.Select(disk =>
@@ -1020,7 +1058,7 @@ internal sealed class Collector : IDisposable
                 $"NETRDMA inst='{TrimForEvent(rdma.Instance, 48)}' rx={rdma.ReceivedBytesPerSecond / 1024d / 1024d:0.00} tx={rdma.SentBytesPerSecond / 1024d / 1024d:0.00} MB/s");
         }
 
-        foreach (var family in HyperVNetworkPdhSampler.Read())
+        foreach (var family in HyperVNetworkPdhSampler.Read(wildcards))
         {
             var active = family.Rates.Count(r => r.TotalBytesPerSecond > 0 || r.ReceivedBytesPerSecond > 0 || r.SentBytesPerSecond > 0);
             AddEvent("INFO", $"NETVSW family='{family.Name}' instances={family.Rates.Length} active={active}");
@@ -1068,13 +1106,13 @@ internal sealed class Collector : IDisposable
         };
     }
 
-    private void MaybeLogPhysicalDiskDiagnostics(bool refreshRequested, PhysicalDiskRow[] disks)
+    private void MaybeLogPhysicalDiskDiagnostics(PhysicalDiskRow[] disks)
     {
-        if (!refreshRequested && (physicalDiskDiagnosticsLogged || disks.Length == 0))
+        if (physicalDiskDiagnosticsLogged || disks.Length == 0 || diskInventory.Refreshing || diskInventory.Current == PhysicalDiskInventory.Empty)
             return;
 
         physicalDiskDiagnosticsLogged = true;
-        foreach (var evt in PhysicalDiskInventory.BuildDiagnostics(disks))
+        foreach (var evt in diskInventory.Current.BuildDiagnostics(disks))
             AddEvent(evt.Severity, evt.Message);
     }
 
@@ -1103,8 +1141,11 @@ internal sealed class Collector : IDisposable
 
     public void Dispose()
     {
+        inventoryStop.Cancel();
+        inventoryStop.Dispose();
         remote.Dispose();
         hostCpuSampler.Dispose();
+        wildcards.Dispose();
         pdh.Dispose();
     }
 }
